@@ -1,0 +1,432 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  ShoppingCart, ShieldCheck, Zap, Star, Search, Filter, 
+  ChevronRight, Gamepad2, Heart, Send, User, LogOut, MessageSquare,
+  Package, ExternalLink, ArrowRight, Wallet, HelpCircle, Tags,
+  LayoutDashboard, History, DollarSign, PlusCircle, AlertCircle,
+  Settings, ShieldAlert, CheckCircle2, XCircle, Users, Globe,
+  MessageSquareQuote, Trophy, Info, Newspaper
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged, signOut 
+} from 'firebase/auth';
+import { 
+  getFirestore, collection, addDoc, query, onSnapshot, serverTimestamp, doc, setDoc, getDoc, updateDoc, deleteDoc
+} from 'firebase/firestore';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'roblox-marketplace-v2';
+
+const MARKET_ITEMS = [
+  { id: 'm1', name: "Neon Shadow Dragon", price: 1250, category: "Pets", rarity: "Legendary", image: "🐉" },
+  { id: 'm2', name: "Frost Fury", price: 850, category: "Pets", rarity: "Ultra-Rare", image: "❄️" },
+  { id: 'm3', name: "Valkyrie Helm", price: 4500, category: "Accessories", rarity: "Limited", image: "🪖" },
+  { id: 'm4', name: "Midnight Blade", price: 600, category: "Weapons", rarity: "Epic", image: "⚔️" },
+  { id: 'm5', name: "Golden Wings", price: 1100, category: "Accessories", rarity: "Legendary", image: "👼" },
+  { id: 'm6', name: "Cerberus", price: 950, category: "Pets", rarity: "Legendary", image: "🐕" },
+];
+
+const ROLES = ["Member", "Trusted Trader", "Moderator", "Middleman", "Admin"];
+
+const App = () => {
+  const [user, setUser] = useState(null);
+  const [userProfile, setUserProfile] = useState({ role: 'Member', displayName: 'Loading...' });
+  const [view, setView] = useState('market'); 
+  const [inventory, setInventory] = useState([]);
+  const [middlemanQueue, setMiddlemanQueue] = useState([]);
+  const [allUsers, setAllUsers] = useState([]);
+  const [globalListings, setGlobalListings] = useState([]);
+  const [forumPosts, setForumPosts] = useState([]);
+  const [isChatOpen, setIsChatOpen] = useState(false);
+  const [messages, setMessages] = useState([]);
+  const [newMessage, setNewMessage] = useState('');
+  const [newPost, setNewPost] = useState({ title: '', content: '' });
+  const chatEndRef = useRef(null);
+
+  // --- Auth & Profile ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) { console.error(error); }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, async (u) => {
+      setUser(u);
+      if (u) {
+        const profileRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', u.uid);
+        const snap = await getDoc(profileRef);
+        if (!snap.exists()) {
+          const name = `User_${u.uid.slice(0,5)}`;
+          const defaultProfile = { uid: u.uid, role: 'Member', displayName: name, bio: "New collector on BloxHub!", joins: new Date().toLocaleDateString() };
+          await setDoc(profileRef, defaultProfile);
+          setUserProfile(defaultProfile);
+        } else {
+          setUserProfile(snap.data());
+        }
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // --- Listeners ---
+  useEffect(() => {
+    if (!user) return;
+    
+    const unsubInv = onSnapshot(collection(db, 'artifacts', appId, 'users', user.uid, 'inventory'), (s) => {
+      setInventory(s.docs.map(d => ({ invId: d.id, ...d.data() })));
+    });
+
+    const unsubChat = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'messages'), (s) => {
+      setMessages(s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a,b) => (a.createdAt?.seconds || 0) - (b.createdAt?.seconds || 0)));
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    });
+
+    const unsubUsers = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'users'), (s) => {
+      setAllUsers(s.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+
+    const unsubForum = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'forum'), (s) => {
+      setForumPosts(s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a,b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)));
+    });
+
+    let unsubQueue = () => {};
+    if (userProfile.role === 'Admin' || userProfile.role === 'Middleman') {
+      unsubQueue = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'middleman_queue'), (s) => {
+        setMiddlemanQueue(s.docs.map(d => ({ queueId: d.id, ...d.data() })));
+      });
+    }
+
+    return () => { 
+      unsubInv(); 
+      unsubChat(); 
+      unsubQueue(); 
+      unsubUsers(); 
+      unsubForum();
+    };
+  }, [user, userProfile.role]);
+
+  // Global Listing Aggregator
+  useEffect(() => {
+    if (allUsers.length === 0 || (view !== 'market' && view !== 'profiles')) return;
+    
+    const unsubs = allUsers.map(u => {
+      return onSnapshot(collection(db, 'artifacts', appId, 'users', u.id, 'inventory'), (s) => {
+        const userItems = s.docs
+          .map(d => ({ invId: d.id, ...d.data(), sellerName: u.displayName || u.id }))
+          .filter(item => item.isListed && !item.inEscrow);
+        
+        setGlobalListings(prev => {
+          const filtered = prev.filter(p => p.ownerId !== u.id);
+          return [...filtered, ...userItems];
+        });
+      });
+    });
+
+    return () => unsubs.forEach(unsub => unsub());
+  }, [allUsers, view]);
+
+  // --- Actions ---
+  const handlePurchaseMarket = async (item) => {
+    if (!user) return;
+    await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'inventory'), {
+      ...item, acquiredAt: serverTimestamp(), ownerId: user.uid, isListed: false, ownerName: userProfile.displayName
+    });
+  };
+
+  const createForumPost = async (e) => {
+    e.preventDefault();
+    if (!newPost.title.trim() || !newPost.content.trim()) return;
+    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'forum'), {
+      ...newPost,
+      authorId: user.uid,
+      authorName: userProfile.displayName,
+      authorRole: userProfile.role,
+      createdAt: serverTimestamp()
+    });
+    setNewPost({ title: '', content: '' });
+  };
+
+  const handleSendMessage = async (e) => {
+    e.preventDefault();
+    if (!newMessage.trim() || !user) return;
+    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'messages'), {
+      text: newMessage,
+      uid: user.uid,
+      displayName: userProfile.displayName,
+      role: userProfile.role,
+      createdAt: serverTimestamp()
+    });
+    setNewMessage('');
+  };
+
+  const SidebarLink = ({ id, icon: Icon, label, adminOnly = false }) => {
+    if (adminOnly && userProfile.role !== 'Admin') return null;
+    return (
+      <button 
+        onClick={() => setView(id)}
+        className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-semibold transition-all ${view === id ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-white hover:bg-white/5'}`}
+      >
+        <Icon size={18} />
+        {label}
+      </button>
+    );
+  };
+
+  const renderContent = () => {
+    switch (view) {
+      case 'market':
+        return (
+          <section className="animate-in fade-in space-y-12">
+            <div>
+              <h1 className="text-3xl font-black mb-8">Official Store</h1>
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+                {MARKET_ITEMS.map(item => (
+                  <div key={item.id} className="bg-[#13161d] border border-white/5 rounded-2xl p-5 flex items-center gap-5">
+                    <div className="w-20 h-20 bg-white/5 rounded-xl flex items-center justify-center text-4xl">{item.image}</div>
+                    <div className="flex-1">
+                      <div className="text-[10px] font-bold text-indigo-400 uppercase mb-1">Official Hub</div>
+                      <h3 className="font-bold">{item.name}</h3>
+                      <button onClick={() => handlePurchaseMarket(item)} className="bg-indigo-600 hover:bg-indigo-500 px-4 py-1.5 rounded-lg text-xs font-bold mt-2">Buy {item.price} RBX</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div>
+              <h2 className="text-2xl font-black mb-6 flex items-center gap-2 text-indigo-400"><Globe size={24}/> Player Listings</h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+                {globalListings.length === 0 && <p className="text-slate-500 italic px-2">No active player listings at the moment.</p>}
+                {globalListings.map(item => (
+                  <div key={item.invId} className="bg-[#13161d] border border-white/5 rounded-2xl p-5 flex items-center gap-5 hover:border-indigo-500/30 transition-colors">
+                    <div className="w-20 h-20 bg-white/5 rounded-xl flex items-center justify-center text-4xl">{item.image}</div>
+                    <div className="flex-1">
+                      <div className="text-[10px] font-bold text-amber-500 uppercase mb-0.5">Sold by {item.sellerName}</div>
+                      <h3 className="font-bold text-sm">{item.name}</h3>
+                      <p className="text-xs text-slate-400 font-mono mt-1">{item.price} RBX</p>
+                      <button 
+                        disabled={item.ownerId === user?.uid}
+                        onClick={() => {}} // Buy logic
+                        className={`px-4 py-1.5 rounded-lg text-xs font-bold mt-2 w-full ${item.ownerId === user?.uid ? 'bg-slate-700 text-slate-400' : 'bg-indigo-600'}`}
+                      >
+                        {item.ownerId === user?.uid ? 'Your Item' : 'Buy Item'}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+        );
+
+      case 'forum':
+        return (
+          <section className="animate-in slide-in-from-bottom-4">
+            <h1 className="text-3xl font-black mb-8 flex items-center gap-3"><MessageSquareQuote className="text-indigo-500"/> Community Forum</h1>
+            <div className="bg-[#13161d] border border-white/5 rounded-3xl p-6 mb-8">
+              <h3 className="font-bold mb-4">Start a Discussion</h3>
+              <form onSubmit={createForumPost} className="space-y-4">
+                <input 
+                  value={newPost.title}
+                  onChange={e => setNewPost({...newPost, title: e.target.value})}
+                  placeholder="Post Title (e.g. Trading tips...)" 
+                  className="w-full bg-[#0a0c10] border border-white/10 rounded-xl px-4 py-3 outline-none focus:border-indigo-500"
+                />
+                <textarea 
+                  value={newPost.content}
+                  onChange={e => setNewPost({...newPost, content: e.target.value})}
+                  placeholder="What's on your mind?" 
+                  className="w-full bg-[#0a0c10] border border-white/10 rounded-xl px-4 py-3 outline-none focus:border-indigo-500 min-h-[100px]"
+                />
+                <button type="submit" className="bg-indigo-600 px-6 py-2 rounded-xl font-bold text-sm hover:bg-indigo-500 transition-colors">Post Discussion</button>
+              </form>
+            </div>
+            <div className="space-y-4">
+              {forumPosts.map(post => (
+                <div key={post.id} className="bg-[#13161d] border border-white/5 rounded-2xl p-6 hover:bg-white/[0.02] transition-colors">
+                  <div className="flex justify-between items-start mb-2">
+                    <h3 className="text-lg font-bold text-white">{post.title}</h3>
+                    <span className="text-[10px] font-black uppercase tracking-widest text-indigo-400 bg-indigo-500/10 px-2 py-1 rounded">{post.authorRole}</span>
+                  </div>
+                  <p className="text-slate-400 text-sm mb-4 leading-relaxed">{post.content}</p>
+                  <div className="flex items-center gap-2 text-[10px] font-bold text-slate-500">
+                    <User size={12}/> {post.authorName} • {post.createdAt?.toDate().toLocaleDateString()}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+
+      case 'profiles':
+        return (
+          <section className="animate-in fade-in">
+            <h1 className="text-3xl font-black mb-8 flex items-center gap-3"><Users className="text-indigo-500"/> Community Members</h1>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {allUsers.map(u => (
+                <div key={u.id} className="bg-[#13161d] border border-white/5 rounded-3xl p-6 text-center group hover:border-indigo-500/50 transition-all">
+                  <div className="w-20 h-20 bg-indigo-600/20 rounded-2xl mx-auto mb-4 flex items-center justify-center text-3xl font-black text-indigo-500 border border-indigo-500/20 group-hover:scale-105 transition-transform">
+                    {u.displayName?.slice(0, 1)}
+                  </div>
+                  <h3 className="font-bold text-lg">{u.displayName}</h3>
+                  <p className="text-[10px] font-black text-indigo-400 uppercase tracking-widest mb-3">{u.role}</p>
+                  <p className="text-xs text-slate-500 line-clamp-2 mb-6 h-8 italic">"{u.bio || "No bio yet."}"</p>
+                  <div className="flex gap-2">
+                    <button className="flex-1 bg-white/5 hover:bg-white/10 py-2 rounded-xl text-xs font-bold">View Inventory</button>
+                    <button className="p-2 bg-indigo-600/10 text-indigo-500 rounded-xl hover:bg-indigo-600 hover:text-white transition-all"><MessageSquare size={16}/></button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+
+      case 'leaderboard':
+        return (
+          <section className="animate-in fade-in">
+             <h1 className="text-3xl font-black mb-8 flex items-center gap-3"><Trophy className="text-amber-500"/> Top Collectors</h1>
+             <div className="bg-[#13161d] border border-white/5 rounded-3xl overflow-hidden">
+                <table className="w-full text-left">
+                  <thead className="bg-white/5 text-[10px] font-black uppercase tracking-widest text-slate-500">
+                    <tr>
+                      <th className="p-6">Rank</th>
+                      <th className="p-6">Collector</th>
+                      <th className="p-6">Collection Size</th>
+                      <th className="p-6 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {allUsers.slice(0, 10).map((u, idx) => (
+                      <tr key={u.id} className="hover:bg-white/[0.02] transition-colors">
+                        <td className="p-6">
+                           <span className={`w-8 h-8 rounded-lg flex items-center justify-center font-black text-sm ${idx === 0 ? 'bg-amber-500 text-black' : idx === 1 ? 'bg-slate-300 text-black' : idx === 2 ? 'bg-orange-600 text-white' : 'bg-white/5 text-slate-400'}`}>
+                              {idx + 1}
+                           </span>
+                        </td>
+                        <td className="p-6">
+                           <div className="flex items-center gap-3">
+                              <div className="w-8 h-8 rounded-full bg-indigo-500/20 flex items-center justify-center text-[10px] font-bold">{u.displayName?.slice(0,1)}</div>
+                              <div>
+                                <div className="font-bold text-sm">{u.displayName}</div>
+                                <div className="text-[10px] text-slate-500 uppercase">{u.role}</div>
+                              </div>
+                           </div>
+                        </td>
+                        <td className="p-6 font-mono text-indigo-400 font-bold">-- Items</td>
+                        <td className="p-6 text-right">
+                          <span className="w-2 h-2 rounded-full bg-green-500 inline-block shadow-[0_0_10px_rgba(34,197,94,0.5)]"></span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+             </div>
+          </section>
+        );
+
+      case 'inventory':
+        return (
+          <section className="animate-in fade-in">
+             <h1 className="text-3xl font-black mb-8">My Collection</h1>
+             <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+               {inventory.map(item => (
+                 <div key={item.invId} className="bg-[#13161d] p-4 rounded-xl border border-white/5 text-center relative group">
+                   <div className="text-4xl mb-2">{item.image}</div>
+                   <div className="font-bold text-xs truncate">{item.name}</div>
+                   {item.isListed && <div className="text-[9px] text-green-500 font-bold uppercase mt-1">On Market</div>}
+                 </div>
+               ))}
+               {inventory.length === 0 && <p className="text-slate-500 italic col-span-full">Your vault is empty.</p>}
+             </div>
+          </section>
+        );
+
+      default:
+        return <div className="text-center py-20 text-slate-500">Coming Soon...</div>;
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0a0c10] text-slate-200 font-sans flex flex-col">
+      <nav className="h-16 bg-[#0f1117]/80 backdrop-blur-xl border-b border-white/5 px-6 flex items-center justify-between sticky top-0 z-50">
+        <div className="flex items-center gap-2 cursor-pointer" onClick={() => setView('market')}>
+          <div className="bg-indigo-600 p-1.5 rounded-lg"><Gamepad2 size={18} /></div>
+          <span className="font-bold text-lg tracking-tight">BloxHub <span className="text-indigo-500 font-black text-xs align-top">V3</span></span>
+        </div>
+        <div className="flex items-center gap-4">
+          <div className="hidden sm:flex flex-col items-end mr-2">
+            <span className="text-[10px] font-black uppercase text-indigo-400 tracking-widest">{userProfile.role}</span>
+            <span className="text-xs font-bold text-slate-400">{userProfile.displayName}</span>
+          </div>
+          <button onClick={() => setIsChatOpen(!isChatOpen)} className="p-2 hover:bg-white/5 rounded-full relative">
+            <MessageSquare size={20} />
+            <span className="absolute top-2 right-2 w-1.5 h-1.5 bg-indigo-500 rounded-full"></span>
+          </button>
+          <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center font-black border border-white/10 uppercase">
+            {userProfile.displayName?.slice(0, 1)}
+          </div>
+        </div>
+      </nav>
+
+      <div className="flex flex-1 overflow-hidden">
+        <aside className="w-64 bg-[#0f1117] border-r border-white/5 p-4 hidden lg:flex flex-col gap-1 overflow-y-auto">
+          <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2 px-4">Navigation</p>
+          <SidebarLink id="market" icon={LayoutDashboard} label="Global Market" />
+          <SidebarLink id="forum" icon={MessageSquareQuote} label="Community Forum" />
+          <SidebarLink id="profiles" icon={Users} label="Player Search" />
+          <SidebarLink id="leaderboard" icon={Trophy} label="Leaderboards" />
+          
+          <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mt-6 mb-2 px-4">Personal</p>
+          <SidebarLink id="inventory" icon={Package} label="My Vault" />
+          <SidebarLink id="sell" icon={DollarSign} label="Market Listing" />
+          
+          <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mt-6 mb-2 px-4">Tools</p>
+          <SidebarLink id="mm-queue" icon={ShieldAlert} label="MM Requests" />
+          <SidebarLink id="settings" icon={Settings} label="Admin Panel" adminOnly={true} />
+        </aside>
+
+        <main className="flex-1 overflow-y-auto p-8 custom-scrollbar">
+          {renderContent()}
+        </main>
+
+        <aside className={`fixed right-0 top-16 bottom-0 w-80 bg-[#0f1117] border-l border-white/5 flex flex-col z-40 transition-transform duration-300 ${isChatOpen ? 'translate-x-0' : 'translate-x-full'}`}>
+          <div className="p-5 border-b border-white/5 flex justify-between items-center bg-[#13161d]">
+            <span className="font-black text-[10px] uppercase tracking-tighter">Global Shoutbox</span>
+            <button onClick={() => setIsChatOpen(false)}>&times;</button>
+          </div>
+          <div className="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar">
+            {messages.map((msg) => (
+              <div key={msg.id} className="group">
+                <div className="text-[10px] font-black text-indigo-400 flex items-center gap-1 uppercase mb-1">
+                  [{msg.role}] {msg.displayName}
+                </div>
+                <div className={`p-3 rounded-2xl text-xs ${msg.uid === user?.uid ? 'bg-indigo-600/20 border border-indigo-500/20' : 'bg-white/5 border border-white/5'}`}>{msg.text}</div>
+              </div>
+            ))}
+            <div ref={chatEndRef} />
+          </div>
+          <form onSubmit={handleSendMessage} className="p-4 bg-[#0a0c10] border-t border-white/5">
+            <input type="text" value={newMessage} onChange={(e) => setNewMessage(e.target.value)} placeholder="Send a global shout..." className="w-full bg-[#13161d] border border-white/10 rounded-xl py-3 px-4 text-xs focus:ring-1 focus:ring-indigo-500 outline-none" />
+          </form>
+        </aside>
+      </div>
+
+      <style dangerouslySetInnerHTML={{ __html: `
+        .custom-scrollbar::-webkit-scrollbar { width: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #1e222d; border-radius: 10px; }
+      `}} />
+    </div>
+  );
+};
+
+export default App;
